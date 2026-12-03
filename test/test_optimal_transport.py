@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import torch
 
+import torchmorph.optimal_transport as ot_impl
 from torchmorph import SinkhornSolver, build_cost_matrix
 
 try:
@@ -324,4 +325,181 @@ def test_threshold_early_stopping_reaches_same_solution(log_space, device):
     assert torch.allclose(early(source, target), full(source, target), rtol=1e-8, atol=1e-10)
     assert torch.allclose(
         early.plan(source, target), full.plan(source, target), rtol=1e-6, atol=1e-10
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_matches_exact_ot(device, dtype, one_hot_side):
+    """Match exact OT for a batch containing sparse and one-hot marginals."""
+    _require_pot()
+    source = _make_positive((3, 5), device="cpu", seed=1601).to(dtype)
+    source[:, 2] = 0
+    source[0] = torch.eye(5, dtype=dtype)[3]  # Both marginals are one-hot in this row.
+    target = torch.eye(5, dtype=dtype)[[0, 4, 2]]
+    if one_hot_side == "source":
+        source, target = target, source
+    # Asymmetry exposes row/column swaps; the transpose also tests non-contiguous input.
+    cost_matrix = _make_positive((5, 5), device="cpu", seed=1607).to(dtype).mT
+    expected = []
+    for a, b in zip(source.double().numpy(), target.double().numpy()):
+        expected.append(ot.emd2(a / a.sum(), b / b.sum(), cost_matrix.double().numpy()))
+
+    distance = SinkhornSolver().one_hot_cost(
+        source.to(device), target.to(device), cost_matrix.to(device), one_hot_side=one_hot_side
+    )
+    torch.testing.assert_close(distance, torch.tensor(expected, device=device, dtype=dtype))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_preprocessing(device, one_hot_side):
+    """Check clamping, normalization, default costs and the single-bin case."""
+    solver = SinkhornSolver()
+    source = torch.tensor([[1.0, 3.0, -1.0]], device=device)
+    target = torch.tensor([[0.0, -2.0, 7.0]], device=device)
+    if one_hot_side == "source":
+        source, target = target, source
+    distance = solver.one_hot_cost(source, target, one_hot_side=one_hot_side)
+    # Normalized mass (1/4, 3/4, 0) travels distances (2, 1, 0).
+    torch.testing.assert_close(distance, torch.tensor([1.25], device=device))
+    torch.testing.assert_close(
+        solver.one_hot_cost(
+            torch.tensor([[2.0]], device=device),
+            torch.tensor([[4.0]], device=device),
+            one_hot_side=one_hot_side,
+        ),
+        torch.zeros(1, device=device),
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_gradcheck(device, one_hot_side):
+    """Check gradients through marginal normalization and the cost matrix."""
+    source = _make_positive((2, 3), device=device, seed=1613).double().requires_grad_()
+    target = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], device=device).double()
+    cost_matrix = _make_positive((3, 3), device=device, seed=1619).double().requires_grad_()
+    solver = SinkhornSolver()
+
+    def cost(marginal, matrix):
+        a, b = (target, marginal) if one_hot_side == "source" else (marginal, target)
+        return solver.one_hot_cost(a, b, matrix, one_hot_side=one_hot_side)
+
+    assert torch.autograd.gradcheck(cost, (source, cost_matrix))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_does_not_iterate(device, one_hot_side, monkeypatch):
+    """Forward and backward bypass iterations regardless of solver settings."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("The one-hot cost must not call an iterative solver")
+
+    for name in ("_scaling_iterations", "_log_iterations", "_run_fused"):
+        monkeypatch.setattr(ot_impl, name, fail)
+    monkeypatch.setattr(SinkhornSolver, "_iterate", fail)
+    source = torch.tensor([[0.25, 0.75, 0.0]], device=device, requires_grad=True)
+    target = torch.tensor([[0.0, 0.0, 1.0]], device=device)
+    a, b = (target, source) if one_hot_side == "source" else (source, target)
+    for log_space, epsilon, max_iter in [(False, 1.0, 1), (True, 1e-9, 10000)]:
+        solver = SinkhornSolver(epsilon=epsilon, max_iter=max_iter, log_space=log_space)
+        for distance in (solver.one_hot_cost(a, b, one_hot_side=one_hot_side), solver(a, b)):
+            torch.testing.assert_close(distance, torch.tensor([1.25], device=device))
+            source.grad = None
+            distance.sum().backward()
+            assert source.grad is not None and torch.isfinite(source.grad).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_forward_routes_mixed_batch_by_row(device, monkeypatch):
+    solver = SinkhornSolver(max_iter=20, log_space=True)
+    source = torch.tensor([[0, 0, 2], [1, 1, 2], [2, 1, 1], [0, 3, 0]], device=device).double()
+    target = torch.tensor([[2, 1, 1], [1, 1e-8, 0], [0, -2, 7], [2, 0, 0]], device=device).double()
+    matrix = torch.tensor([[0, 1, 2], [3, 0, 4], [5, 6, 0]], device=device).double()
+    dense_cost = solver(source[1:2], target[1:2], matrix)
+    iterate = ot_impl._log_iterations
+    batch_sizes = []
+
+    def record_iterations(a, *args):
+        batch_sizes.append(a.shape[0])
+        return iterate(a, *args)
+
+    monkeypatch.setattr(ot_impl, "_log_iterations", record_iterations)
+    matrix.requires_grad_()
+    costs = solver(source, target, matrix)
+    expected = torch.tensor([4, 0, 2, 3], device=device, dtype=matrix.dtype)
+    expected[1] = dense_cost[0]
+    torch.testing.assert_close(costs, expected)
+    assert batch_sizes == [1]
+
+    costs.sum().backward()
+    expected_gradient = matrix.new_tensor([[0, 0, 0.5], [1, 0, 0.25], [0.5, 0.25, 0.5]])
+    torch.testing.assert_close(matrix.grad, expected_gradient)
+
+
+def test_forward_preserves_sinkhorn_path_for_trainable_one_hot(monkeypatch):
+    source = torch.tensor([[0.0, 1.0]], requires_grad=True)
+    target = torch.tensor([[0.5, 0.5]])
+    solver = SinkhornSolver()
+    sentinel = torch.tensor([2.0])
+    monkeypatch.setattr(solver, "_sinkhorn_distance", lambda *args: sentinel)
+    assert solver(source, target) is sentinel
+
+
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [0.0, 0.0, 0.0],
+        [1e-14, 0.0, 0.0],
+        [0.2, 0.8, 0.0],
+        [1.0, 1e-8, 0.0],
+    ],
+)
+def test_one_hot_cost_rejects_invalid_labels(one_hot_side, values):
+    """Reject a batch if any label has invalid mass or multiple nonzero entries."""
+    source = torch.tensor([[0.2, 0.3, 0.5], [0.2, 0.3, 0.5]])
+    # In float32, [1, 1e-8, 0] keeps max == 1 and exercises count_nonzero.
+    target = torch.tensor([[0.0, 1.0, 0.0], values])
+    if one_hot_side == "source":
+        source, target = target, source
+    with pytest.raises(ValueError, match="must be one-hot"):
+        SinkhornSolver().one_hot_cost(source, target, one_hot_side=one_hot_side)
+
+
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_rejects_trainable_label(one_hot_side):
+    """Reject gradients on the fixed one-hot label for either side."""
+    source = torch.tensor([[0.0, 1.0, 0.0]])
+    target = source.clone()
+    (source if one_hot_side == "source" else target).requires_grad_()
+    with pytest.raises(ValueError, match="must not require gradients"):
+        SinkhornSolver().one_hot_cost(source, target, one_hot_side=one_hot_side)
+
+
+def test_one_hot_cost_rejects_invalid_side():
+    source = torch.tensor([[0.0, 1.0]])
+    with pytest.raises(ValueError, match="one_hot_side"):
+        SinkhornSolver().one_hot_cost(source, source, one_hot_side="both")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("log_space", LOG_SPACE)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_one_hot_cost_matches_iterative_cost(device, log_space, one_hot_side):
+    """Match iterative costs within tolerance in a numerically stable regime."""
+    source = _make_positive((3, 5), device=device, seed=1631)
+    target = torch.eye(5, device=device)[[0, 4, 2]]
+    if one_hot_side == "source":
+        source, target = target, source
+    cost_matrix = _make_positive((5, 5), device=device, seed=1637).mT
+    solver = SinkhornSolver(epsilon=1.5, max_iter=10, log_space=log_space)
+    torch.testing.assert_close(
+        solver.one_hot_cost(source, target, cost_matrix, one_hot_side=one_hot_side),
+        solver._sinkhorn_distance(*solver.data_preprocess(source, target, cost_matrix)),
+        rtol=1e-5,
+        atol=1e-6,
     )

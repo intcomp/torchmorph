@@ -40,6 +40,16 @@ def _use_fused_kernels(t: Tensor) -> bool:
     return t.is_cuda and t.dtype == torch.float32
 
 
+def _one_hot_rows(marginal: Tensor) -> Tensor:
+    return (marginal.amax(dim=-1) == 1) & (marginal.count_nonzero(dim=-1) == 1)
+
+
+def _one_hot_transport_cost(marginal, label, cost_matrix, one_hot_side):
+    indices = label.argmax(dim=-1)
+    costs = cost_matrix[indices, :] if one_hot_side == "source" else cost_matrix[:, indices].mT
+    return (marginal * costs).sum(dim=-1)
+
+
 def _transpose_or_self(matrix: Tensor) -> Tensor:
     """Return the contiguous transpose, reusing the input when it is symmetric.
 
@@ -177,6 +187,10 @@ class SinkhornSolver(nn.Module):
     use PyTorch operations. Set ``log_space=True`` for better stability at small
     regularization values.
 
+    When a normalized source or target row is one-hot and does not require
+    gradients, its transport plan is fixed. The solver computes its cost
+    directly. See ``one_hot_cost`` to select the fixed side explicitly.
+
     Args:
         epsilon (float): Positive entropy-regularization strength.
         max_iter (int): Positive maximum number of Sinkhorn iterations.
@@ -281,6 +295,10 @@ class SinkhornSolver(nn.Module):
     ) -> Tensor:
         """Compute transport costs between corresponding marginal rows
 
+        Rows with a fixed one-hot source or target use the exact transport
+        cost and support gradients through the other marginal and the cost
+        matrix. The remaining rows use Sinkhorn iterations.
+
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
                 ``(n, d)``.
@@ -302,6 +320,41 @@ class SinkhornSolver(nn.Module):
             ```
         """
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        if source.numel() == 0 or (source.requires_grad and target.requires_grad):
+            return self._sinkhorn_distance(source, target, cost_matrix)
+
+        no_labels = torch.zeros(source.shape[0], dtype=torch.bool, device=source.device)
+        target_labels = no_labels if target.requires_grad else _one_hot_rows(target)
+        source_labels = no_labels if source.requires_grad else _one_hot_rows(source)
+        source_labels = source_labels & ~target_labels  # Prefer target if both sides are fixed.
+        iterative_rows = ~(target_labels | source_labels)
+        if iterative_rows.all():
+            return self._sinkhorn_distance(source, target, cost_matrix)
+
+        row_groups = []
+        cost_groups = []
+        for mask, one_hot_side in (
+            (target_labels, "target"),
+            (source_labels, "source"),
+            (iterative_rows, None),
+        ):
+            rows = mask.nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            a, b = source[rows], target[rows]
+            if one_hot_side == "target":
+                costs = _one_hot_transport_cost(a, b, cost_matrix, one_hot_side)
+            elif one_hot_side == "source":
+                costs = _one_hot_transport_cost(b, a, cost_matrix, one_hot_side)
+            else:
+                costs = self._sinkhorn_distance(a, b, cost_matrix)
+            row_groups.append(rows)
+            cost_groups.append(costs)
+
+        costs = torch.cat(cost_groups)
+        return torch.empty_like(costs).index_copy(0, torch.cat(row_groups), costs)
+
+    def _sinkhorn_distance(self, source, target, cost_matrix):
         return _SinkhornDistance.apply(
             source,
             target,
@@ -311,6 +364,33 @@ class SinkhornSolver(nn.Module):
             self.threshold,
             self.log_space,
         )
+
+    def one_hot_cost(
+        self,
+        source: Tensor,
+        target: Tensor,
+        cost_matrix: Optional[Tensor] = None,
+        *,
+        one_hot_side: str = "target",
+    ) -> Tensor:
+        """Closed-form balanced optimal transport with a fixed one-hot marginal.
+
+        Takes (n, d) histograms and returns (n,) transport costs after the usual
+        preprocessing. one_hot_side selects a fixed "target" or "source" label.
+        A one-hot target selects a column of the cost matrix; a one-hot source
+        selects a row. Gradients flow through the other marginal and the costs.
+        No iterations, entropy term or self-transport correction are used.
+        """
+        if one_hot_side not in ("source", "target"):
+            raise ValueError('one_hot_side must be "source" or "target".')
+        label = source if one_hot_side == "source" else target
+        if label.requires_grad:
+            raise ValueError("The one-hot marginal must not require gradients.")
+        source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        marginal, label = (target, source) if one_hot_side == "source" else (source, target)
+        if not _one_hot_rows(label).all():
+            raise ValueError("The selected marginal must be one-hot.")
+        return _one_hot_transport_cost(marginal, label, cost_matrix, one_hot_side)
 
     @torch.no_grad()
     def plan(
