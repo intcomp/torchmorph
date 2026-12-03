@@ -3,6 +3,8 @@ from typing import Optional
 import torch
 from torch import Tensor, nn
 
+_MIN_NORMALIZATION_MASS = 1e-12
+
 
 def build_cost_matrix(shape, p=2, device=None) -> Tensor:
     """Build pairwise distances between points on a spatial grid
@@ -38,6 +40,11 @@ def build_cost_matrix(shape, p=2, device=None) -> Tensor:
 
 def _use_fused_kernels(t: Tensor) -> bool:
     return t.is_cuda and t.dtype == torch.float32
+
+
+def _has_normalizable_mass(marginal: Tensor) -> Tensor:
+    mass = marginal.detach().clamp(min=0).sum(dim=-1)
+    return torch.isfinite(mass) & (mass > 0) & (mass >= _MIN_NORMALIZATION_MASS)
 
 
 def _one_hot_rows(marginal: Tensor) -> Tensor:
@@ -283,8 +290,8 @@ class SinkhornSolver(nn.Module):
 
         source = source.clamp(min=0)
         target = target.clamp(min=0)
-        source = source / source.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-        target = target / target.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        source = source / source.sum(dim=-1, keepdim=True).clamp(min=_MIN_NORMALIZATION_MASS)
+        target = target / target.sum(dim=-1, keepdim=True).clamp(min=_MIN_NORMALIZATION_MASS)
         return source, target, cost_matrix
 
     def forward(
@@ -295,9 +302,10 @@ class SinkhornSolver(nn.Module):
     ) -> Tensor:
         """Compute transport costs between corresponding marginal rows
 
-        Rows with a fixed one-hot source or target use the exact transport
-        cost and support gradients through the other marginal and the cost
-        matrix. The remaining rows use Sinkhorn iterations.
+        Rows with two normalizable marginals and a fixed one-hot source or
+        target use the exact transport cost and support gradients through the
+        other marginal and the cost matrix. The remaining rows use Sinkhorn
+        iterations.
 
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
@@ -319,13 +327,15 @@ class SinkhornSolver(nn.Module):
             torch.Size([2])
             ```
         """
+        raw_source, raw_target = source, target
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
         if source.numel() == 0 or (source.requires_grad and target.requires_grad):
             return self._sinkhorn_distance(source, target, cost_matrix)
 
         no_labels = torch.zeros(source.shape[0], dtype=torch.bool, device=source.device)
-        target_labels = no_labels if target.requires_grad else _one_hot_rows(target)
-        source_labels = no_labels if source.requires_grad else _one_hot_rows(source)
+        valid_mass = _has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)
+        target_labels = no_labels if target.requires_grad else _one_hot_rows(target) & valid_mass
+        source_labels = no_labels if source.requires_grad else _one_hot_rows(source) & valid_mass
         source_labels = source_labels & ~target_labels  # Prefer target if both sides are fixed.
         iterative_rows = ~(target_labels | source_labels)
         if iterative_rows.all():
@@ -378,7 +388,9 @@ class SinkhornSolver(nn.Module):
         Takes (n, d) histograms and returns (n,) transport costs after the usual
         preprocessing. one_hot_side selects a fixed "target" or "source" label.
         A one-hot target selects a column of the cost matrix; a one-hot source
-        selects a row. Gradients flow through the other marginal and the costs.
+        selects a row. Each marginal must have finite positive mass of at
+        least 1e-12 after clamping. Gradients flow through the other marginal
+        and the costs.
         No iterations, entropy term or self-transport correction are used.
         """
         if one_hot_side not in ("source", "target"):
@@ -386,10 +398,15 @@ class SinkhornSolver(nn.Module):
         label = source if one_hot_side == "source" else target
         if label.requires_grad:
             raise ValueError("The one-hot marginal must not require gradients.")
+        raw_source, raw_target = source, target
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
         marginal, label = (target, source) if one_hot_side == "source" else (source, target)
         if not _one_hot_rows(label).all():
             raise ValueError("The selected marginal must be one-hot.")
+        if not (_has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)).all():
+            raise ValueError(
+                "Each marginal must have finite positive mass of at least 1e-12 after clamping."
+            )
         return _one_hot_transport_cost(marginal, label, cost_matrix, one_hot_side)
 
     @torch.no_grad()

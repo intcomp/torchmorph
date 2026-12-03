@@ -480,6 +480,56 @@ def test_one_hot_cost_rejects_trainable_label(one_hot_side):
         SinkhornSolver().one_hot_cost(source, target, one_hot_side=one_hot_side)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+@pytest.mark.parametrize("invalid_mass", [0.0, 1e-14, float("inf"), float("nan")])
+def test_one_hot_cost_rejects_invalid_other_marginal(device, one_hot_side, invalid_mass):
+    marginal = torch.tensor([[0.0, invalid_mass, 0.0]], dtype=torch.float64, device=device)
+    label = marginal.new_tensor([[1.0, 0.0, 0.0]])
+    a, b = (label, marginal) if one_hot_side == "source" else (marginal, label)
+
+    with pytest.raises(ValueError, match="finite positive mass"):
+        SinkhornSolver().one_hot_cost(a, b, one_hot_side=one_hot_side)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("one_hot_side", ["source", "target"])
+def test_forward_routes_invalid_mass_to_sinkhorn(device, one_hot_side, monkeypatch):
+    solver = SinkhornSolver()
+    marginal = torch.tensor(
+        [
+            [0.0, 5e-13, 5e-13],
+            [0.0, 0.0, 0.0],
+            [0.0, 1e-14, 0.0],
+            [0.0, float("inf"), 0.0],
+            [0.0, float("nan"), 0.0],
+            [0.0, 0.0, 4.0],
+        ],
+        dtype=torch.float64,
+        device=device,
+    )
+    label = marginal.new_tensor([[7.0, 0.0, 0.0]]).expand_as(marginal)
+    a, b = (label, marginal) if one_hot_side == "source" else (marginal, label)
+    expected_iterative = solver.data_preprocess(a[1:5], b[1:5])
+    batches = []
+
+    def record_iterations(source, target, cost_matrix):
+        batches.append((source, target, cost_matrix))
+        return marginal.new_tensor([11.0, 12.0, 13.0, 14.0])
+
+    monkeypatch.setattr(solver, "_sinkhorn_distance", record_iterations)
+    torch.testing.assert_close(
+        solver(a, b), marginal.new_tensor([1.5, 11.0, 12.0, 13.0, 14.0, 2.0])
+    )
+    assert len(batches) == 1
+    for actual, expected in zip(batches[0], expected_iterative):
+        torch.testing.assert_close(actual, expected, equal_nan=True)
+
+    valid = [0, 5]
+    costs = solver.one_hot_cost(a[valid], b[valid], one_hot_side=one_hot_side)
+    torch.testing.assert_close(costs, marginal.new_tensor([1.5, 2.0]))
+
+
 def test_one_hot_cost_rejects_invalid_side():
     source = torch.tensor([[0.0, 1.0]])
     with pytest.raises(ValueError, match="one_hot_side"):
