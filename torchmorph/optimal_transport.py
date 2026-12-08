@@ -3,6 +3,8 @@ from typing import Optional
 import torch
 from torch import Tensor, nn
 
+_MIN_NORMALIZATION_MASS = 1e-12
+
 
 def build_cost_matrix(shape, p=2, device=None) -> Tensor:
     """Build pairwise distances between points on a spatial grid
@@ -38,6 +40,64 @@ def build_cost_matrix(shape, p=2, device=None) -> Tensor:
 
 def _use_fused_kernels(t: Tensor) -> bool:
     return t.is_cuda and t.dtype == torch.float32
+
+
+def _has_normalizable_mass(marginal: Tensor) -> Tensor:
+    mass = marginal.detach().clamp(min=0).sum(dim=-1)
+    return torch.isfinite(mass) & (mass > 0) & (mass >= _MIN_NORMALIZATION_MASS)
+
+
+def _one_hot_rows(marginal: Tensor) -> Tensor:
+    return (marginal.amax(dim=-1) == 1) & (marginal.count_nonzero(dim=-1) == 1)
+
+
+def _sparse_plan(masses, points, fixed_side):
+    """Place the assigned masses at the fixed points in source-to-target order."""
+    batch_size, bins, support = masses.shape
+    indices = points.unsqueeze(1).expand(batch_size, bins, support)
+    plan = masses.new_zeros((batch_size, bins, bins)).scatter_(-1, indices, masses)
+    return plan.mT if fixed_side == "source" else plan
+
+
+def _one_hot_transport(marginal, label, cost_matrix, fixed_side, *, return_plan=False):
+    """Assign all mass to or from the fixed point.
+    label is the fixed one-hot distribution. marginal holds the masses on the other side.
+    cost_matrix[i, j] is the unit cost from i to j. fixed_side names the fixed side.
+    """
+    indices = label.argmax(dim=-1)
+    if return_plan:
+        return _sparse_plan(marginal.unsqueeze(-1), indices.unsqueeze(-1), fixed_side)
+    costs = cost_matrix[indices, :] if fixed_side == "source" else cost_matrix[:, indices].mT
+    return (marginal * costs).sum(dim=-1)
+
+
+def _two_point_transport(marginal, label, cost_matrix, fixed_side, *, return_plan=False):
+    """Fill the first point in order of increasing extra cost, then use the second.
+    label gives the two points and their quotas. marginal holds the masses on the other side.
+    cost_matrix[i, j] is the unit cost from i to j. fixed_side names the two-point side.
+    """
+    quotas, points = label.topk(2, dim=-1)
+    costs_by_point = cost_matrix.mT if fixed_side == "target" else cost_matrix
+    cost_first, cost_second = costs_by_point[points].unbind(dim=1)
+
+    # Sort by the extra cost of choosing the first point over the second.
+    order = (cost_first - cost_second).argsort(dim=-1, stable=True)
+    mass_sorted = marginal.gather(-1, order)
+    mass_before = torch.cat(
+        (torch.zeros_like(mass_sorted[:, :1]), mass_sorted.cumsum(dim=-1)[:, :-1]), dim=-1
+    )
+
+    # Fill the first point's remaining quota and send the rest to the second.
+    mass_first = torch.minimum(mass_sorted, (quotas[:, :1] - mass_before).clamp_min(0))
+    mass_second = mass_sorted - mass_first
+    if return_plan:
+        masses_sorted = torch.stack((mass_first, mass_second), dim=-1)
+        original_bins = order.unsqueeze(-1).expand_as(masses_sorted)
+        masses = torch.empty_like(masses_sorted).scatter_(1, original_bins, masses_sorted)
+        return _sparse_plan(masses, points, fixed_side)
+
+    cost = mass_first * cost_first.gather(-1, order) + mass_second * cost_second.gather(-1, order)
+    return cost.sum(dim=-1)
 
 
 def _transpose_or_self(matrix: Tensor) -> Tensor:
@@ -177,6 +237,10 @@ class SinkhornSolver(nn.Module):
     use PyTorch operations. Set ``log_space=True`` for better stability at small
     regularization values.
 
+    When one marginal is fixed and has mass in one or two bins, the solver
+    computes the exact transport cost directly. See ``one_hot_cost`` to select
+    a fixed one-hot side explicitly.
+
     Args:
         epsilon (float): Positive entropy-regularization strength.
         max_iter (int): Positive maximum number of Sinkhorn iterations.
@@ -269,8 +333,8 @@ class SinkhornSolver(nn.Module):
 
         source = source.clamp(min=0)
         target = target.clamp(min=0)
-        source = source / source.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-        target = target / target.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        source = source / source.sum(dim=-1, keepdim=True).clamp(min=_MIN_NORMALIZATION_MASS)
+        target = target / target.sum(dim=-1, keepdim=True).clamp(min=_MIN_NORMALIZATION_MASS)
         return source, target, cost_matrix
 
     def forward(
@@ -280,6 +344,11 @@ class SinkhornSolver(nn.Module):
         cost_matrix: Optional[Tensor] = None,
     ) -> Tensor:
         """Compute transport costs between corresponding marginal rows
+
+        Rows with two normalizable marginals and a fixed source or target
+        with one or two nonzero bins use the exact transport cost and support
+        gradients through the other marginal and the cost matrix. The remaining
+        rows use Sinkhorn iterations.
 
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
@@ -301,7 +370,61 @@ class SinkhornSolver(nn.Module):
             torch.Size([2])
             ```
         """
+        return self._routed_transport(source, target, cost_matrix, return_plan=False)
+
+    def _routed_transport(self, source, target, cost_matrix, *, return_plan):
+        solve_sinkhorn = self._sinkhorn_plan if return_plan else self._sinkhorn_distance
+        raw_source, raw_target = source, target
+        # Read the input flags before normalization, which may run under no_grad.
+        source_fixed = not raw_source.requires_grad
+        target_fixed = not raw_target.requires_grad
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        if source.numel() == 0 or not (source_fixed or target_fixed):
+            return solve_sinkhorn(source, target, cost_matrix)
+
+        # Normalization can leave rows below unit mass when the denominator is clamped.
+        valid_mass = _has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)
+        no_support = torch.full_like(valid_mass, 3, dtype=torch.long)
+        source_support = source.count_nonzero(dim=-1) if source_fixed else no_support
+        target_support = target.count_nonzero(dim=-1) if target_fixed else no_support
+        # Prefer fewer nonzero bins, then prefer target when the support sizes match.
+        use_source = valid_mass & (source_support < target_support)
+        use_target = valid_mass & (target_support <= source_support)
+        source_one = use_source & (source_support == 1) & (source.amax(dim=-1) == 1)
+        target_one = use_target & (target_support == 1) & (target.amax(dim=-1) == 1)
+        source_two = use_source & (source_support == 2)
+        target_two = use_target & (target_support == 2)
+        iterative_rows = ~(source_one | target_one | source_two | target_two)
+        if iterative_rows.all():
+            return solve_sinkhorn(source, target, cost_matrix)
+
+        row_groups = []
+        result_groups = []
+        for mask, fixed_side, solve_sparse in (
+            (target_one, "target", _one_hot_transport),
+            (source_one, "source", _one_hot_transport),
+            (target_two, "target", _two_point_transport),
+            (source_two, "source", _two_point_transport),
+            (iterative_rows, None, None),
+        ):
+            rows = mask.nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            a, b = source[rows], target[rows]
+            if fixed_side == "target":
+                result = solve_sparse(a, b, cost_matrix, fixed_side, return_plan=return_plan)
+            elif fixed_side == "source":
+                result = solve_sparse(b, a, cost_matrix, fixed_side, return_plan=return_plan)
+            else:
+                result = solve_sinkhorn(a, b, cost_matrix)
+            row_groups.append(rows)
+            result_groups.append(result)
+
+        # Restore input order after computing the groups separately.
+        results = torch.cat(result_groups)
+        return torch.empty_like(results).index_copy(0, torch.cat(row_groups), results)
+
+    def _sinkhorn_distance(self, source, target, cost_matrix):
         return _SinkhornDistance.apply(
             source,
             target,
@@ -312,6 +435,40 @@ class SinkhornSolver(nn.Module):
             self.log_space,
         )
 
+    def one_hot_cost(
+        self,
+        source: Tensor,
+        target: Tensor,
+        cost_matrix: Optional[Tensor] = None,
+        *,
+        one_hot_side: str = "target",
+    ) -> Tensor:
+        """Closed-form balanced optimal transport with a fixed one-hot marginal.
+
+        Takes (n, d) histograms and returns (n,) transport costs after the usual
+        preprocessing. one_hot_side selects a fixed "target" or "source" label.
+        A one-hot target selects a column of the cost matrix; a one-hot source
+        selects a row. Each marginal must have finite positive mass of at
+        least 1e-12 after clamping. Gradients flow through the other marginal
+        and the costs.
+        No iterations, entropy term or self-transport correction are used.
+        """
+        if one_hot_side not in ("source", "target"):
+            raise ValueError('one_hot_side must be "source" or "target".')
+        label = source if one_hot_side == "source" else target
+        if label.requires_grad:
+            raise ValueError("The one-hot marginal must not require gradients.")
+        raw_source, raw_target = source, target
+        source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        marginal, label = (target, source) if one_hot_side == "source" else (source, target)
+        if not _one_hot_rows(label).all():
+            raise ValueError("The selected marginal must be one-hot.")
+        if not (_has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)).all():
+            raise ValueError(
+                "Each marginal must have finite positive mass of at least 1e-12 after clamping."
+            )
+        return _one_hot_transport(marginal, label, cost_matrix, one_hot_side)
+
     @torch.no_grad()
     def plan(
         self,
@@ -319,8 +476,9 @@ class SinkhornSolver(nn.Module):
         target: Tensor,
         cost_matrix: Optional[Tensor] = None,
     ) -> Tensor:
-        """Reconstruct transport plans in the log domain
+        """Compute transport plans using the same per-row routing as forward
 
+        Entry [b, i, j] is the mass sent from source bin i to target bin j.
         This method runs without gradient tracking.
 
         Args:
@@ -343,7 +501,9 @@ class SinkhornSolver(nn.Module):
             torch.Size([1, 3, 3])
             ```
         """
-        source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        return self._routed_transport(source, target, cost_matrix, return_plan=True)
+
+    def _sinkhorn_plan(self, source, target, cost_matrix):
         log_u, log_v = self._iterate(source, target, cost_matrix)
         return torch.exp(log_u.unsqueeze(-1) - cost_matrix / self.epsilon + log_v.unsqueeze(-2))
 
@@ -357,8 +517,8 @@ class SinkhornSolver(nn.Module):
         """Compute centered dual potentials for both marginals
 
         The potentials are the envelope-theorem gradients of the entropic
-        transport cost with respect to normalized marginals. This method runs
-        without gradient tracking.
+        transport cost with respect to normalized marginals. They are computed
+        with Sinkhorn for every row. This method runs without gradient tracking.
 
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
