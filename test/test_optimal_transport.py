@@ -359,7 +359,9 @@ def test_one_hot_cost_matches_exact_ot(device, dtype, one_hot_side):
     distance = SinkhornSolver().one_hot_cost(
         source.to(device), target.to(device), cost_matrix.to(device), one_hot_side=one_hot_side
     )
-    torch.testing.assert_close(distance, torch.tensor(expected, device=device, dtype=dtype))
+    torch.testing.assert_close(
+        distance, torch.tensor(expected, device=device, dtype=dtype), atol=1e-6, rtol=0
+    )
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -543,7 +545,7 @@ def test_forward_grid_routes_match_pot(shape, log_space, dtype, device, monkeypa
     torch.testing.assert_close(iterative, regularized, atol=tol, rtol=tol)
     torch.testing.assert_close(actual[1], regularized[1], atol=tol, rtol=tol)
     sparse = [0, 2, 3, 4, 5]
-    torch.testing.assert_close(actual[sparse], exact[sparse], atol=tol, rtol=tol)
+    torch.testing.assert_close(actual[sparse], exact[sparse], atol=1e-6, rtol=0)
     torch.testing.assert_close(actual[[0, 2]], iterative[[0, 2]], atol=tol, rtol=tol)
     assert (actual[[3, 4, 5]] <= iterative[[3, 4, 5]] + tol).all()
 
