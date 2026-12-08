@@ -452,13 +452,17 @@ def test_forward_routes_mixed_batch_by_row(device, monkeypatch):
 
 
 @pytest.mark.parametrize("values", [[0.0, 1.0, 0.0], [0.0, 0.4, 0.6]])
-def test_forward_preserves_sinkhorn_path_for_trainable_sparse_marginal(values, monkeypatch):
-    source = torch.tensor([values], requires_grad=True)
-    target = torch.tensor([[0.5, 0.25, 0.25]])
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_forward_preserves_sinkhorn_path_for_trainable_sparse_marginal(values, side, monkeypatch):
+    sparse = torch.tensor([values], requires_grad=True)
+    dense = torch.tensor([[0.5, 0.25, 0.25]])
+    source, target = (sparse, dense) if side == "source" else (dense, sparse)
     solver = SinkhornSolver()
     sentinel = torch.tensor([2.0])
     monkeypatch.setattr(solver, "_sinkhorn_distance", lambda *args: sentinel)
     assert solver(source, target) is sentinel
+    with torch.no_grad():
+        assert solver(source, target) is sentinel
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -542,6 +546,12 @@ def test_forward_grid_routes_match_pot(shape, log_space, dtype, device, monkeypa
     torch.testing.assert_close(actual[sparse], exact[sparse], atol=tol, rtol=tol)
     torch.testing.assert_close(actual[[0, 2]], iterative[[0, 2]], atol=tol, rtol=tol)
     assert (actual[[3, 4, 5]] <= iterative[[3, 4, 5]] + tol).all()
+
+    plan = solver.plan(source, target, matrix.requires_grad_())
+    assert not plan.requires_grad
+    torch.testing.assert_close(plan.sum(dim=-1), a, atol=tol, rtol=tol)
+    torch.testing.assert_close(plan.sum(dim=-2), b, atol=tol, rtol=tol)
+    torch.testing.assert_close((plan * c).sum(dim=(-2, -1)), actual, atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("fixed_side", ["source", "target"])
