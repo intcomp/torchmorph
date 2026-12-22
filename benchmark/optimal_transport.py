@@ -62,6 +62,37 @@ def run_sinkhorn_relative_error(H=32, W=32, epsilon=1.0, max_iter=100):
     return torch.linalg.norm(plan[0] - ot_plan) / torch.clamp(torch.linalg.norm(ot_plan), min=1e-12)
 
 
+def run_one_hot_benchmark(n=64, H=32, W=32, epsilon=1.0, max_iter=100):
+    """Compare the exact one-hot route of forward with full Sinkhorn in cost and time.
+
+    A one-hot marginal admits a single feasible plan, so the cost gap measures how far
+    Sinkhorn is from convergence. Both routes are timed from the same raw inputs.
+    """
+    solver, source, _, cost_matrix = _grid_problem(n, H, W, epsilon, max_iter)
+    labels = torch.randint(H * W, (n,), device=source.device)
+    target = torch.nn.functional.one_hot(labels, H * W).to(source.dtype)
+    args = (source, target, cost_matrix)
+    stmts = {
+        "exact": "solver(*args)",
+        "sinkhorn": "solver._sinkhorn_distance(*solver.data_preprocess(*args))",
+    }
+    times = {
+        name: benchmark.Timer(stmt=stmt, globals={"solver": solver, "args": args})
+        .blocked_autorange(min_run_time=1)
+        .median
+        for name, stmt in stmts.items()
+    }
+    exact = solver(*args)
+    iterative = solver._sinkhorn_distance(*solver.data_preprocess(*args))
+    rel_error = (exact - iterative).abs() / iterative.abs().clamp(min=1e-12)
+    return {
+        "max_rel_error": rel_error.max().item(),
+        "exact_ms": times["exact"] * 1e3,
+        "sinkhorn_ms": times["sinkhorn"] * 1e3,
+        "speedup": times["sinkhorn"] / times["exact"],
+    }
+
+
 def reference_error_check(size=32, epsilon=10.0, max_iter=200, verbose=False):
     """Compare log-space fused-kernel potentials against POT's sinkhorn_log."""
     if not torch.cuda.is_available():
@@ -131,4 +162,5 @@ def print_reference_error_table(
 
 
 if __name__ == "__main__":
+    print(run_one_hot_benchmark())
     print_reference_error_table()

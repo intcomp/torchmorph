@@ -47,6 +47,11 @@ def _has_normalizable_mass(marginal: Tensor) -> Tensor:
     return torch.isfinite(mass) & (mass > 0) & (mass >= _MIN_NORMALIZATION_MASS)
 
 
+def _valid_mass_rows(source: Tensor, target: Tensor) -> Tensor:
+    """Rows whose raw source and target both normalize without clamping."""
+    return _has_normalizable_mass(source) & _has_normalizable_mass(target)
+
+
 def _one_hot_rows(marginal: Tensor) -> Tensor:
     return (marginal.amax(dim=-1) == 1) & (marginal.count_nonzero(dim=-1) == 1)
 
@@ -67,7 +72,7 @@ def _one_hot_transport(marginal, label, cost_matrix, fixed_side, *, return_plan=
     indices = label.argmax(dim=-1)
     if return_plan:
         return _sparse_plan(marginal.unsqueeze(-1), indices.unsqueeze(-1), fixed_side)
-    costs = cost_matrix[indices, :] if fixed_side == "source" else cost_matrix[:, indices].mT
+    costs = (cost_matrix.mT if fixed_side == "target" else cost_matrix)[indices]
     return (marginal * costs).sum(dim=-1)
 
 
@@ -374,55 +379,59 @@ class SinkhornSolver(nn.Module):
 
     def _routed_transport(self, source, target, cost_matrix, *, return_plan):
         solve_sinkhorn = self._sinkhorn_plan if return_plan else self._sinkhorn_distance
-        raw_source, raw_target = source, target
         # Read the input flags before normalization, which may run under no_grad.
-        source_fixed = not raw_source.requires_grad
-        target_fixed = not raw_target.requires_grad
+        source_fixed = not source.requires_grad
+        target_fixed = not target.requires_grad
+        raw_source, raw_target = source, target
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
         if source.numel() == 0 or not (source_fixed or target_fixed):
             return solve_sinkhorn(source, target, cost_matrix)
 
         # Normalization can leave rows below unit mass when the denominator is clamped.
-        valid_mass = _has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)
-        no_support = torch.full_like(valid_mass, 3, dtype=torch.long)
-        source_support = source.count_nonzero(dim=-1) if source_fixed else no_support
-        target_support = target.count_nonzero(dim=-1) if target_fixed else no_support
+        valid_mass = _valid_mass_rows(raw_source, raw_target)
+
+        # A side that needs gradients is never used as the fixed side.
+        excluded = torch.full_like(valid_mass, 3, dtype=torch.long)
+        source_support = source.count_nonzero(dim=-1) if source_fixed else excluded
+        target_support = target.count_nonzero(dim=-1) if target_fixed else excluded
         # Prefer fewer nonzero bins, then prefer target when the support sizes match.
+        # Valid rows with one nonzero bin normalize to exactly one, so they are one-hot.
         use_source = valid_mass & (source_support < target_support)
         use_target = valid_mass & (target_support <= source_support)
-        source_one = use_source & (source_support == 1) & (source.amax(dim=-1) == 1)
-        target_one = use_target & (target_support == 1) & (target.amax(dim=-1) == 1)
-        source_two = use_source & (source_support == 2)
-        target_two = use_target & (target_support == 2)
-        iterative_rows = ~(source_one | target_one | source_two | target_two)
-        if iterative_rows.all():
+        routes = (
+            (use_target & (target_support == 1), "target", _one_hot_transport),
+            (use_source & (source_support == 1), "source", _one_hot_transport),
+            (use_target & (target_support == 2), "target", _two_point_transport),
+            (use_source & (source_support == 2), "source", _two_point_transport),
+        )
+        # Group index per row (the masks are disjoint); the last group is Sinkhorn.
+        # Reading the group sizes is the only host sync.
+        group = torch.full_like(source_support, len(routes))
+        for index, (mask, _, _) in enumerate(routes):
+            group = torch.where(mask, index, group)
+        counts = torch.bincount(group, minlength=len(routes) + 1).tolist()
+        if counts[-1] == group.numel():
             return solve_sinkhorn(source, target, cost_matrix)
 
-        row_groups = []
-        result_groups = []
-        for mask, fixed_side, solve_sparse in (
-            (target_one, "target", _one_hot_transport),
-            (source_one, "source", _one_hot_transport),
-            (target_two, "target", _two_point_transport),
-            (source_two, "source", _two_point_transport),
-            (iterative_rows, None, None),
-        ):
-            rows = mask.nonzero(as_tuple=True)[0]
+        out = None
+        row_groups = group.argsort(stable=True).split(counts)
+        for rows, route in zip(row_groups, (*routes, None)):
             if rows.numel() == 0:
                 continue
             a, b = source[rows], target[rows]
-            if fixed_side == "target":
-                result = solve_sparse(a, b, cost_matrix, fixed_side, return_plan=return_plan)
-            elif fixed_side == "source":
-                result = solve_sparse(b, a, cost_matrix, fixed_side, return_plan=return_plan)
-            else:
+            if route is None:
                 result = solve_sinkhorn(a, b, cost_matrix)
-            row_groups.append(rows)
-            result_groups.append(result)
-
-        # Restore input order after computing the groups separately.
-        results = torch.cat(result_groups)
-        return torch.empty_like(results).index_copy(0, torch.cat(row_groups), results)
+            else:
+                _, fixed_side, solve_sparse = route
+                marginal, label = (b, a) if fixed_side == "source" else (a, b)
+                result = solve_sparse(
+                    marginal, label, cost_matrix, fixed_side, return_plan=return_plan
+                )
+            if out is None:
+                out = result.new_empty((group.numel(), *result.shape[1:]))
+            # Restore input order while writing each group.
+            out[rows] = result
+        return out
 
     def _sinkhorn_distance(self, source, target, cost_matrix):
         return _SinkhornDistance.apply(
@@ -463,7 +472,7 @@ class SinkhornSolver(nn.Module):
         marginal, label = (target, source) if one_hot_side == "source" else (source, target)
         if not _one_hot_rows(label).all():
             raise ValueError("The selected marginal must be one-hot.")
-        if not (_has_normalizable_mass(raw_source) & _has_normalizable_mass(raw_target)).all():
+        if not _valid_mass_rows(raw_source, raw_target).all():
             raise ValueError(
                 "Each marginal must have finite positive mass of at least 1e-12 after clamping."
             )

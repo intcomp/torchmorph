@@ -37,6 +37,11 @@ def _make_positive(shape, device, seed):
     return torch.rand(shape, generator=generator, device=device) + 0.1
 
 
+def _orient(marginal, label, label_side):
+    """Return (source, target) with label on label_side."""
+    return (label, marginal) if label_side == "source" else (marginal, label)
+
+
 def _pot_plan(source, target, cost_matrix, solver):
     return ot.sinkhorn(
         source.detach().cpu().numpy().astype(np.float64),
@@ -344,12 +349,10 @@ def test_threshold_early_stopping_reaches_same_solution(log_space, device):
 def test_one_hot_cost_matches_exact_ot(device, dtype, one_hot_side):
     """Match exact OT for a batch containing sparse and one-hot marginals."""
     _require_pot()
-    source = _make_positive((3, 5), device="cpu", seed=1601).to(dtype)
-    source[:, 2] = 0
-    source[0] = torch.eye(5, dtype=dtype)[3]  # Both marginals are one-hot in this row.
-    target = torch.eye(5, dtype=dtype)[[0, 4, 2]]
-    if one_hot_side == "source":
-        source, target = target, source
+    marginal = _make_positive((3, 5), device="cpu", seed=1601).to(dtype)
+    marginal[:, 2] = 0
+    marginal[0] = torch.eye(5, dtype=dtype)[3]  # Both marginals are one-hot in this row.
+    source, target = _orient(marginal, torch.eye(5, dtype=dtype)[[0, 4, 2]], one_hot_side)
     # Asymmetry exposes row/column swaps; the transpose also tests non-contiguous input.
     cost_matrix = _make_positive((5, 5), device="cpu", seed=1607).to(dtype).mT
     expected = []
@@ -369,10 +372,11 @@ def test_one_hot_cost_matches_exact_ot(device, dtype, one_hot_side):
 def test_one_hot_cost_preprocessing(device, one_hot_side):
     """Check clamping, normalization, default costs and the single-bin case."""
     solver = SinkhornSolver()
-    source = torch.tensor([[1.0, 3.0, -1.0]], device=device)
-    target = torch.tensor([[0.0, -2.0, 7.0]], device=device)
-    if one_hot_side == "source":
-        source, target = target, source
+    source, target = _orient(
+        torch.tensor([[1.0, 3.0, -1.0]], device=device),
+        torch.tensor([[0.0, -2.0, 7.0]], device=device),
+        one_hot_side,
+    )
     distance = solver.one_hot_cost(source, target, one_hot_side=one_hot_side)
     # Normalized mass (1/4, 3/4, 0) travels distances (2, 1, 0).
     torch.testing.assert_close(distance, torch.tensor([1.25], device=device))
@@ -396,7 +400,7 @@ def test_one_hot_cost_gradcheck(device, one_hot_side):
     solver = SinkhornSolver()
 
     def cost(marginal, matrix):
-        a, b = (target, marginal) if one_hot_side == "source" else (marginal, target)
+        a, b = _orient(marginal, target, one_hot_side)
         return solver.one_hot_cost(a, b, matrix, one_hot_side=one_hot_side)
 
     assert torch.autograd.gradcheck(cost, (source, cost_matrix))
@@ -415,7 +419,7 @@ def test_one_hot_cost_does_not_iterate(device, one_hot_side, monkeypatch):
     monkeypatch.setattr(SinkhornSolver, "_iterate", fail)
     source = torch.tensor([[0.25, 0.75, 0.0]], device=device, requires_grad=True)
     target = torch.tensor([[0.0, 0.0, 1.0]], device=device)
-    a, b = (target, source) if one_hot_side == "source" else (source, target)
+    a, b = _orient(source, target, one_hot_side)
     for log_space, epsilon, max_iter in [(False, 1.0, 1), (True, 1e-9, 10000)]:
         solver = SinkhornSolver(epsilon=epsilon, max_iter=max_iter, log_space=log_space)
         for distance in (solver.one_hot_cost(a, b, one_hot_side=one_hot_side), solver(a, b)):
@@ -458,7 +462,7 @@ def test_forward_routes_mixed_batch_by_row(device, monkeypatch):
 def test_forward_preserves_sinkhorn_path_for_trainable_sparse_marginal(values, side, monkeypatch):
     sparse = torch.tensor([values], requires_grad=True)
     dense = torch.tensor([[0.5, 0.25, 0.25]])
-    source, target = (sparse, dense) if side == "source" else (dense, sparse)
+    source, target = _orient(dense, sparse, side)
     solver = SinkhornSolver()
     sentinel = torch.tensor([2.0])
     monkeypatch.setattr(solver, "_sinkhorn_distance", lambda *args: sentinel)
@@ -562,7 +566,7 @@ def test_sparse_routing_requires_valid_mass_on_both_sides(fixed_side, value, mon
     solver = SinkhornSolver()
     invalid = torch.tensor([[value, 0.0, 0.0], [0.0, value, 0.0]], dtype=torch.float64)
     labels = invalid.new_tensor([[0.0, 1.0, 0.0], [0.0, 0.4, 0.6]])
-    source, target = (labels, invalid) if fixed_side == "source" else (invalid, labels)
+    source, target = _orient(invalid, labels, fixed_side)
     fallback = invalid.new_tensor([17.0, 23.0])
 
     def check_fallback(a, b, _):
@@ -587,11 +591,10 @@ def test_sparse_routing_requires_valid_mass_on_both_sides(fixed_side, value, mon
 )
 def test_one_hot_cost_rejects_invalid_labels(one_hot_side, values):
     """Reject a batch if any label has invalid mass or multiple nonzero entries."""
-    source = torch.tensor([[0.2, 0.3, 0.5], [0.2, 0.3, 0.5]])
+    marginal = torch.tensor([[0.2, 0.3, 0.5], [0.2, 0.3, 0.5]])
     # In float32, [1, 1e-8, 0] keeps max == 1 and exercises count_nonzero.
-    target = torch.tensor([[0.0, 1.0, 0.0], values])
-    if one_hot_side == "source":
-        source, target = target, source
+    label = torch.tensor([[0.0, 1.0, 0.0], values])
+    source, target = _orient(marginal, label, one_hot_side)
     with pytest.raises(ValueError, match="must be one-hot"):
         SinkhornSolver().one_hot_cost(source, target, one_hot_side=one_hot_side)
 
@@ -607,12 +610,13 @@ def test_one_hot_cost_rejects_trainable_label(one_hot_side):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
 @pytest.mark.parametrize("one_hot_side", ["source", "target"])
 @pytest.mark.parametrize("invalid_mass", [0.0, 1e-14, float("inf"), float("nan")])
-def test_one_hot_cost_rejects_invalid_other_marginal(device, one_hot_side, invalid_mass):
-    marginal = torch.tensor([[0.0, invalid_mass, 0.0]], dtype=torch.float64, device=device)
+def test_one_hot_cost_rejects_invalid_other_marginal(device, dtype, one_hot_side, invalid_mass):
+    marginal = torch.tensor([[0.0, invalid_mass, 0.0]], dtype=dtype, device=device)
     label = marginal.new_tensor([[1.0, 0.0, 0.0]])
-    a, b = (label, marginal) if one_hot_side == "source" else (marginal, label)
+    a, b = _orient(marginal, label, one_hot_side)
 
     with pytest.raises(ValueError, match="finite positive mass"):
         SinkhornSolver().one_hot_cost(a, b, one_hot_side=one_hot_side)
@@ -635,7 +639,7 @@ def test_forward_routes_invalid_mass_to_sinkhorn(device, one_hot_side, monkeypat
         device=device,
     )
     label = marginal.new_tensor([[7.0, 0.0, 0.0]]).expand_as(marginal)
-    a, b = (label, marginal) if one_hot_side == "source" else (marginal, label)
+    a, b = _orient(marginal, label, one_hot_side)
     expected_iterative = solver.data_preprocess(a[1:5], b[1:5])
     batches = []
 
@@ -667,10 +671,11 @@ def test_one_hot_cost_rejects_invalid_side():
 @pytest.mark.parametrize("one_hot_side", ["source", "target"])
 def test_one_hot_cost_matches_iterative_cost(device, log_space, one_hot_side):
     """Match iterative costs within tolerance in a numerically stable regime."""
-    source = _make_positive((3, 5), device=device, seed=1631)
-    target = torch.eye(5, device=device)[[0, 4, 2]]
-    if one_hot_side == "source":
-        source, target = target, source
+    source, target = _orient(
+        _make_positive((3, 5), device=device, seed=1631),
+        torch.eye(5, device=device)[[0, 4, 2]],
+        one_hot_side,
+    )
     cost_matrix = _make_positive((5, 5), device=device, seed=1637).mT
     solver = SinkhornSolver(epsilon=1.5, max_iter=10, log_space=log_space)
     torch.testing.assert_close(
