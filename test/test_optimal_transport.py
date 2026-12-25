@@ -149,6 +149,23 @@ def test_distance_matches_pot_sinkhorn(log_space, device):
     assert torch.allclose(distance, expected, rtol=5e-3, atol=1e-5)
 
 
+@pytest.mark.parametrize("sparse", [[0.0, 1.0, 0.0], [0.0, 0.4, 0.6]])
+@pytest.mark.parametrize("fixed_side", ["source", "target"])
+def test_potentials_rejects_batches_with_exact_rows(sparse, fixed_side):
+    dense = torch.tensor([0.2, 0.3, 0.5])
+    mixed = torch.stack((dense, dense.new_tensor(sparse)))
+    dense_batch = dense.expand_as(mixed)
+    source, target = _orient(dense_batch, mixed, fixed_side)
+    solver = SinkhornSolver(log_space=True, fixed_side=fixed_side)
+
+    with pytest.raises(ValueError, match="unavailable for exact sparse OT"):
+        solver.potentials(source, target)
+
+    f, g = solver.potentials(dense_batch, dense_batch)
+    assert f.shape == g.shape == dense_batch.shape
+    assert torch.isfinite(f).all() and torch.isfinite(g).all()
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("log_space", LOG_SPACE)
 def test_plan_matches_pot_sinkhorn_grid_cost(log_space, device):
@@ -421,7 +438,9 @@ def test_one_hot_cost_does_not_iterate(device, one_hot_side, monkeypatch):
     target = torch.tensor([[0.0, 0.0, 1.0]], device=device)
     a, b = _orient(source, target, one_hot_side)
     for log_space, epsilon, max_iter in [(False, 1.0, 1), (True, 1e-9, 10000)]:
-        solver = SinkhornSolver(epsilon=epsilon, max_iter=max_iter, log_space=log_space)
+        solver = SinkhornSolver(
+            epsilon=epsilon, max_iter=max_iter, log_space=log_space, fixed_side=one_hot_side
+        )
         for distance in (solver.one_hot_cost(a, b, one_hot_side=one_hot_side), solver(a, b)):
             torch.testing.assert_close(distance, torch.tensor([1.25], device=device))
             source.grad = None
@@ -431,7 +450,7 @@ def test_one_hot_cost_does_not_iterate(device, one_hot_side, monkeypatch):
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_forward_routes_mixed_batch_by_row(device, monkeypatch):
-    solver = SinkhornSolver(max_iter=20, log_space=True)
+    solver = SinkhornSolver(max_iter=20, log_space=True, fixed_side="both")
     source = torch.tensor([[0, 0, 2], [1, 1, 2], [2, 1, 1], [0, 3, 0]], device=device).double()
     target = torch.tensor([[2, 1, 1], [1, 1e-8, 1e-8], [0, -2, 7], [2, 0, 0]], device=device)
     target = target.double()
@@ -445,30 +464,51 @@ def test_forward_routes_mixed_batch_by_row(device, monkeypatch):
         return iterate(a, *args)
 
     monkeypatch.setattr(ot_impl, "_log_iterations", record_iterations)
-    matrix.requires_grad_()
     costs = solver(source, target, matrix)
     expected = torch.tensor([4, 0, 2, 3], device=device, dtype=matrix.dtype)
     expected[1] = dense_cost[0]
     torch.testing.assert_close(costs, expected)
     assert batch_sizes == [1]
 
-    costs.sum().backward()
+    matrix.requires_grad_()
+    with pytest.raises(ValueError, match="trainable cost_matrix"):
+        solver(source, target, matrix)
+    assert batch_sizes == [1]
+    with torch.no_grad():
+        torch.testing.assert_close(solver(source, target, matrix), expected)
+
+    exact_rows = [0, 2, 3]
+    solver(source[exact_rows], target[exact_rows], matrix).sum().backward()
     expected_gradient = matrix.new_tensor([[0, 0, 0.5], [1, 0, 0.25], [0.5, 0.25, 0.5]])
     torch.testing.assert_close(matrix.grad, expected_gradient)
 
 
 @pytest.mark.parametrize("values", [[0.0, 1.0, 0.0], [0.0, 0.4, 0.6]])
 @pytest.mark.parametrize("side", ["source", "target"])
-def test_forward_preserves_sinkhorn_path_for_trainable_sparse_marginal(values, side, monkeypatch):
+@pytest.mark.parametrize("declare_fixed_side", [False, True])
+def test_forward_preserves_sinkhorn_path_for_trainable_sparse_marginal(
+    values, side, declare_fixed_side, monkeypatch
+):
     sparse = torch.tensor([values], requires_grad=True)
     dense = torch.tensor([[0.5, 0.25, 0.25]])
     source, target = _orient(dense, sparse, side)
-    solver = SinkhornSolver()
+    other_side = "target" if side == "source" else "source"
+    solver = SinkhornSolver(fixed_side=other_side if declare_fixed_side else None)
     sentinel = torch.tensor([2.0])
     monkeypatch.setattr(solver, "_sinkhorn_distance", lambda *args: sentinel)
     assert solver(source, target) is sentinel
     with torch.no_grad():
-        assert solver(source, target) is sentinel
+        prediction = sparse * 1
+        assert not prediction.requires_grad
+        assert solver(*_orient(dense, prediction, side)) is sentinel
+
+
+def test_forward_rejects_gradients_on_declared_fixed_side():
+    source = torch.tensor([[0.25, 0.5, 0.25]])
+    target = torch.tensor([[0.0, 0.4, 0.6]], requires_grad=True)
+    solver = SinkhornSolver(fixed_side="target")
+    with torch.no_grad(), pytest.raises(ValueError, match="declared fixed"):
+        solver(source, target)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -477,7 +517,7 @@ def test_forward_two_point_cost_splits_mass(device, fixed_side, monkeypatch):
     marginal = torch.tensor([[0.6, 0.25, 0.15]], device=device, dtype=torch.float64)
     label = marginal.new_tensor([[0.5, 0.0, 0.5]])
     matrix = marginal.new_tensor([[1, 9, 4], [2, 8, 2], [6, 7, 3]])
-    solver = SinkhornSolver()
+    solver = SinkhornSolver(fixed_side=fixed_side)
 
     def fail(*args):
         pytest.fail("A fixed two-point marginal should bypass Sinkhorn")
@@ -519,7 +559,7 @@ def test_forward_grid_routes_match_pot(shape, log_space, dtype, device, monkeypa
     matrix = build_cost_matrix(shape, device=device).to(dtype)
     matrix[0, -1] += 0.5  # Catch reversed transport on asymmetric costs.
     source, target = source.flatten(start_dim=1), target.flatten(start_dim=1)
-    solver = SinkhornSolver(epsilon=1.5, max_iter=250, log_space=log_space)
+    solver = SinkhornSolver(epsilon=1.5, max_iter=250, log_space=log_space, fixed_side="both")
     a, b, c = solver.data_preprocess(source, target, matrix)
     iterate = solver._sinkhorn_distance
 
@@ -563,7 +603,7 @@ def test_forward_grid_routes_match_pot(shape, log_space, dtype, device, monkeypa
 @pytest.mark.parametrize("fixed_side", ["source", "target"])
 @pytest.mark.parametrize("value", [0.0, -1.0, 1e-14, float("inf"), float("nan")])
 def test_sparse_routing_requires_valid_mass_on_both_sides(fixed_side, value, monkeypatch):
-    solver = SinkhornSolver()
+    solver = SinkhornSolver(fixed_side=fixed_side)
     invalid = torch.tensor([[value, 0.0, 0.0], [0.0, value, 0.0]], dtype=torch.float64)
     labels = invalid.new_tensor([[0.0, 1.0, 0.0], [0.0, 0.4, 0.6]])
     source, target = _orient(invalid, labels, fixed_side)
@@ -625,7 +665,7 @@ def test_one_hot_cost_rejects_invalid_other_marginal(device, dtype, one_hot_side
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("one_hot_side", ["source", "target"])
 def test_forward_routes_invalid_mass_to_sinkhorn(device, one_hot_side, monkeypatch):
-    solver = SinkhornSolver()
+    solver = SinkhornSolver(fixed_side=one_hot_side)
     marginal = torch.tensor(
         [
             [0.0, 5e-13, 5e-13],

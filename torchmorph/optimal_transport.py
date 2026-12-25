@@ -242,9 +242,9 @@ class SinkhornSolver(nn.Module):
     use PyTorch operations. Set ``log_space=True`` for better stability at small
     regularization values.
 
-    When one marginal is fixed and has mass in one or two bins, the solver
-    computes the exact transport cost directly. See ``one_hot_cost`` to select
-    a fixed one-hot side explicitly.
+    By default every row uses Sinkhorn. Set ``fixed_side`` to enable exact
+    transport for rows with one or two nonzero bins on the declared side.
+    ``one_hot_cost`` computes the one-hot solution directly.
 
     Args:
         epsilon (float): Positive entropy-regularization strength.
@@ -253,6 +253,9 @@ class SinkhornSolver(nn.Module):
             PyTorch implementation. Fused CUDA kernels always run ``max_iter``.
         p (float): Norm used by the default one-dimensional cost matrix.
         log_space (bool): Run Sinkhorn iterations in the log domain.
+        fixed_side (str, optional): Declare ``"source"``, ``"target"``, or ``"both"``
+            as fixed for exact sparse routing. Declared inputs must not require
+            gradients. ``None`` uses Sinkhorn for every row.
 
     Example:
         ```pycon
@@ -266,7 +269,9 @@ class SinkhornSolver(nn.Module):
         ```
     """
 
-    def __init__(self, epsilon=1.0, max_iter=100, threshold=0.0, p=2, log_space=False):
+    def __init__(
+        self, epsilon=1.0, max_iter=100, threshold=0.0, p=2, log_space=False, *, fixed_side=None
+    ):
         super().__init__()
         if epsilon <= 0:
             raise ValueError("epsilon must be positive.")
@@ -274,16 +279,20 @@ class SinkhornSolver(nn.Module):
             raise ValueError("max_iter must be positive.")
         if threshold < 0:
             raise ValueError("threshold must be non-negative.")
+        if fixed_side not in (None, "source", "target", "both"):
+            raise ValueError('fixed_side must be None, "source", "target", or "both".')
         self.epsilon = epsilon
         self.max_iter = max_iter
         self.threshold = threshold
         self.p = p
         self.log_space = log_space
+        self.fixed_side = fixed_side
 
     def extra_repr(self):
         return (
             f"epsilon={self.epsilon}, max_iter={self.max_iter}, "
-            f"threshold={self.threshold}, log_space={self.log_space}"
+            f"threshold={self.threshold}, log_space={self.log_space}, "
+            f"fixed_side={self.fixed_side!r}"
         )
 
     def data_preprocess(
@@ -350,10 +359,12 @@ class SinkhornSolver(nn.Module):
     ) -> Tensor:
         """Compute transport costs between corresponding marginal rows
 
-        Rows with two normalizable marginals and a fixed source or target
-        with one or two nonzero bins use the exact transport cost and support
-        gradients through the other marginal and the cost matrix. The remaining
-        rows use Sinkhorn iterations.
+        When fixed_side is set, rows with valid mass on both sides and one or
+        two nonzero bins on a declared side use exact transport. The remaining
+        rows use Sinkhorn. Exact rows support gradients through the other
+        marginal and the cost matrix. Sinkhorn does not return a cost-matrix
+        gradient. With gradient tracking enabled, a trainable cost matrix is
+        rejected if the batch mixes exact and Sinkhorn rows.
 
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
@@ -377,20 +388,21 @@ class SinkhornSolver(nn.Module):
         """
         return self._routed_transport(source, target, cost_matrix, return_plan=False)
 
-    def _routed_transport(self, source, target, cost_matrix, *, return_plan):
-        solve_sinkhorn = self._sinkhorn_plan if return_plan else self._sinkhorn_distance
-        # Read the input flags before normalization, which may run under no_grad.
-        source_fixed = not source.requires_grad
-        target_fixed = not target.requires_grad
-        raw_source, raw_target = source, target
-        source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
-        if source.numel() == 0 or not (source_fixed or target_fixed):
-            return solve_sinkhorn(source, target, cost_matrix)
+    def _sparse_routes(self, raw_source, raw_target, source, target):
+        if self.fixed_side is None or source.numel() == 0:
+            return ()
+
+        source_fixed = self.fixed_side in ("source", "both")
+        target_fixed = self.fixed_side in ("target", "both")
+        if (source_fixed and raw_source.requires_grad) or (
+            target_fixed and raw_target.requires_grad
+        ):
+            raise ValueError("Inputs declared fixed must not require gradients.")
 
         # Normalization can leave rows below unit mass when the denominator is clamped.
         valid_mass = _valid_mass_rows(raw_source, raw_target)
 
-        # A side that needs gradients is never used as the fixed side.
+        # Only sides explicitly declared fixed can use the exact route.
         excluded = torch.full_like(valid_mass, 3, dtype=torch.long)
         source_support = source.count_nonzero(dim=-1) if source_fixed else excluded
         target_support = target.count_nonzero(dim=-1) if target_fixed else excluded
@@ -398,20 +410,33 @@ class SinkhornSolver(nn.Module):
         # Valid rows with one nonzero bin normalize to exactly one, so they are one-hot.
         use_source = valid_mass & (source_support < target_support)
         use_target = valid_mass & (target_support <= source_support)
-        routes = (
+        return (
             (use_target & (target_support == 1), "target", _one_hot_transport),
             (use_source & (source_support == 1), "source", _one_hot_transport),
             (use_target & (target_support == 2), "target", _two_point_transport),
             (use_source & (source_support == 2), "source", _two_point_transport),
         )
+
+    def _routed_transport(self, source, target, cost_matrix, *, return_plan):
+        solve_sinkhorn = self._sinkhorn_plan if return_plan else self._sinkhorn_distance
+        raw_source, raw_target = source, target
+        source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        routes = self._sparse_routes(raw_source, raw_target, source, target)
+        if not routes:
+            return solve_sinkhorn(source, target, cost_matrix)
+
         # Group index per row (the masks are disjoint); the last group is Sinkhorn.
         # Reading the group sizes is the only host sync.
-        group = torch.full_like(source_support, len(routes))
+        group = source.new_full((source.shape[0],), len(routes), dtype=torch.long)
         for index, (mask, _, _) in enumerate(routes):
             group = torch.where(mask, index, group)
         counts = torch.bincount(group, minlength=len(routes) + 1).tolist()
         if counts[-1] == group.numel():
             return solve_sinkhorn(source, target, cost_matrix)
+        if counts[-1] and not return_plan and torch.is_grad_enabled() and cost_matrix.requires_grad:
+            raise ValueError(
+                "A trainable cost_matrix is unsupported in a mixed exact/Sinkhorn batch."
+            )
 
         out = None
         row_groups = group.argsort(stable=True).split(counts)
@@ -526,8 +551,9 @@ class SinkhornSolver(nn.Module):
         """Compute centered dual potentials for both marginals
 
         The potentials are the envelope-theorem gradients of the entropic
-        transport cost with respect to normalized marginals. They are computed
-        with Sinkhorn for every row. This method runs without gradient tracking.
+        transport cost with respect to normalized marginals. This method raises
+        ValueError if any row would use an exact sparse solution in forward.
+        It runs without gradient tracking.
 
         Args:
             source (torch.Tensor): Floating-point source marginals with shape
@@ -551,7 +577,11 @@ class SinkhornSolver(nn.Module):
             (torch.Size([1, 3]), torch.Size([1, 3]))
             ```
         """
+        raw_source, raw_target = source, target
         source, target, cost_matrix = self.data_preprocess(source, target, cost_matrix)
+        routes = self._sparse_routes(raw_source, raw_target, source, target)
+        if routes and torch.stack([mask for mask, _, _ in routes]).any():
+            raise ValueError("potentials() is unavailable for exact sparse OT rows.")
         log_u, log_v = self._iterate(source, target, cost_matrix)
         f = self.epsilon * log_u
         g = self.epsilon * log_v
